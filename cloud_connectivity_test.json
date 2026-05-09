@@ -1,0 +1,18 @@
+[
+  {
+    "step": "GET /me",
+    "ok": true,
+    "detail": {
+      "status": 200,
+      "body": "{\"apiKeyName\":\"yunshang\",\"userId\":190178724,\"createdAt\":\"2026-04-30T03:59:57.214Z\",\"userEmail\":\"365019475@qq.com\",\"userFirstName\":\"xiao\",\"userLastName\":\"mo\"}"
+    }
+  },
+  {
+    "step": "POST /agents",
+    "ok": false,
+    "detail": {
+      "status": 400,
+      "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Failed to verify existence of branch 'main' in repository lsdefine/GenericAgent. Please ensure the branch name is correct.\"}}"
+    }
+  }
+]

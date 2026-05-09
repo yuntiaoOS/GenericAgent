@@ -61,7 +61,9 @@ class GenericAgent:
         for k, cfg in mykeys.items():
             if not any(x in k for x in ['api', 'config', 'cookie']): continue
             try:
-                if 'mixin' in k: llm_sessions += [{'mixin_cfg': cfg}]
+                if 'mixin' in k:
+                    if isinstance(cfg, dict) and cfg.get('disabled'): continue
+                    llm_sessions += [{'mixin_cfg': cfg}]
                 elif c := resolve_client(k): llm_sessions += [c]
             except: pass
         for i, s in enumerate(llm_sessions):

@@ -1,0 +1,17 @@
+[
+  {
+    "ref": null,
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Failed to determine repository default branch\"}}"
+  },
+  {
+    "ref": "master",
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Failed to verify existence of branch 'master' in repository lsdefine/GenericAgent. Please ensure the branch name is correct.\"}}"
+  },
+  {
+    "ref": "main",
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Failed to verify existence of branch 'main' in repository lsdefine/GenericAgent. Please ensure the branch name is correct.\"}}"
+  }
+]

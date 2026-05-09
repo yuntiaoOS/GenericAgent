@@ -1,0 +1,4 @@
+{
+  "status": 201,
+  "body": "{\"agent\":{\"id\":\"bc-e19a1892-2dfd-41c9-abed-a290f63259af\",\"name\":\"Composer-2 non-fast mode\",\"status\":\"ACTIVE\",\"env\":{\"type\":\"cloud\"},\"repos\":[{\"url\":\"https://github.com/yuntiaoOS/GenericAgent\",\"startingRef\":\"main\"}],\"workOnCurrentBranch\":false,\"autoCreatePR\":false,\"url\":\"https://cursor.com/agents/bc-e19a1892-2dfd-41c9-abed-a290f63259af\",\"createdAt\":\"2026-05-08T13:33:32.166Z\",\"updatedAt\":\"2026-05-08T13:33:34.967Z\",\"latestRunId\":\"run-eb952938-b3d9-44a6-b89a-62666251715c\"},\"run\":{\"id\":\"run-eb952938-b3d9-44a6-b89a-62666251715c\",\"agentId\":\"bc-e19a1892-2dfd-41c9-abed-a290f63259af\",\"status\":\"CREATING\",\"createdAt\":\"2026-05-08T13:33:32.166Z\",\"updatedAt\":\"2026-05-08T13:33:32.166Z\"}}"
+}

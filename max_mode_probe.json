@@ -1,0 +1,52 @@
+[
+  {
+    "params": [
+      {
+        "id": "max_mode",
+        "value": false
+      }
+    ],
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Expected string, received boolean\"}}"
+  },
+  {
+    "params": [
+      {
+        "id": "max_mode",
+        "value": "off"
+      }
+    ],
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"invalid_model\",\"message\":\"Model 'composer-2' does not match a known variant. Call GET /v1/models to list valid id+params combinations.\"}}"
+  },
+  {
+    "params": [
+      {
+        "id": "max",
+        "value": false
+      }
+    ],
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Expected string, received boolean\"}}"
+  },
+  {
+    "params": [
+      {
+        "id": "max",
+        "value": "off"
+      }
+    ],
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"invalid_model\",\"message\":\"Model 'composer-2' does not match a known variant. Call GET /v1/models to list valid id+params combinations.\"}}"
+  },
+  {
+    "params": [
+      {
+        "id": "thinking",
+        "value": "medium"
+      }
+    ],
+    "status": 400,
+    "body": "{\"error\":{\"code\":\"invalid_model\",\"message\":\"Model 'composer-2' does not match a known variant. Call GET /v1/models to list valid id+params combinations.\"}}"
+  }
+]

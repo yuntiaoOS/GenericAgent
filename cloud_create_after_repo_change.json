@@ -1,0 +1,4 @@
+{
+  "status": 201,
+  "body": "{\"agent\":{\"id\":\"bc-e54ac244-d72f-49f2-8db7-058f90412467\",\"name\":\"GenericAgent connectivity test\",\"status\":\"ACTIVE\",\"env\":{\"type\":\"cloud\"},\"repos\":[{\"url\":\"https://github.com/yuntiaoOS/GenericAgent\",\"startingRef\":\"main\"}],\"workOnCurrentBranch\":false,\"autoCreatePR\":false,\"url\":\"https://cursor.com/agents/bc-e54ac244-d72f-49f2-8db7-058f90412467\",\"createdAt\":\"2026-05-08T13:24:04.896Z\",\"updatedAt\":\"2026-05-08T13:24:08.155Z\",\"latestRunId\":\"run-d1ea9f94-79f0-4138-aa7a-145e01abb50a\"},\"run\":{\"id\":\"run-d1ea9f94-79f0-4138-aa7a-145e01abb50a\",\"agentId\":\"bc-e54ac244-d72f-49f2-8db7-058f90412467\",\"status\":\"CREATING\",\"createdAt\":\"2026-05-08T13:24:04.896Z\",\"updatedAt\":\"2026-05-08T13:24:04.896Z\"}}"
+}

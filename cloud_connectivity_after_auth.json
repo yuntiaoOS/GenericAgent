@@ -1,0 +1,26 @@
+[
+  {
+    "step": "GET /me",
+    "ok": true,
+    "detail": {
+      "status": 200,
+      "body": "{\"apiKeyName\":\"yunshang\",\"userId\":190178724,\"createdAt\":\"2026-04-30T03:59:57.214Z\",\"userEmail\":\"365019475@qq.com\",\"userFirstName\":\"xiao\",\"userLastName\":\"mo\"}"
+    }
+  },
+  {
+    "step": "GET /repositories",
+    "ok": true,
+    "detail": {
+      "status": 200,
+      "body": "{\"items\":[{\"url\":\"https://github.com/yuntiaoOS/yuntiaoOS.github.io\"},{\"url\":\"https://github.com/yuntiaoOS/coreDataTest\"},{\"url\":\"https://github.com/yuntiaoOS/swift_CollectionViewLayout\"},{\"url\":\"https://github.com/yuntiaoOS/SnapKit\"},{\"url\":\"https://github.com/yuntiaoOS/gold-miner\"},{\"url\":\"https://github.com/yuntiaoOS/swift\"},{\"url\":\"https://github.com/yuntiaoOS/lottie-ios\"},{\"url\":\"https://github.com/yuntiaoOS/iOS-Weekly\"},{\"url\":\"https://github.com/yuntiaoOS/iina\"},{\"url\":\"https://github.com/yuntiaoOS/Messenger\"},{\"url\":\"https://github.com/yuntiaoOS/Halfrost-Field\"},{\"url\":\"https://github.com/yuntiaoOS/incubator-weex\"},{\"url\":\"https://github.com/yuntiaoOS/CocoaLumberjack\"},{\"url\":\"https://github.com/yuntiaoOS/WeChatTweak-macOS\"},{\"url\":\"https://github.com/yuntiaoOS/QMUI_iOS\"},{\"url\":\"ht"
+    }
+  },
+  {
+    "step": "POST /agents",
+    "ok": false,
+    "detail": {
+      "status": 400,
+      "body": "{\"error\":{\"code\":\"validation_error\",\"message\":\"Failed to verify existence of branch 'main' in repository lsdefine/GenericAgent. Please ensure the branch name is correct.\"}}"
+    }
+  }
+]

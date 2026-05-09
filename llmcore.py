@@ -701,6 +701,186 @@ class NativeOAISession(NativeClaudeSession):
         messages = _ensure_thinking_blocks(messages, self.model)
         return (yield from _openai_stream(self, _msgs_claude2oai(messages)))
 
+class CursorCloudAgentSession(BaseSession):
+    """Cursor Cloud Agents API session.
+    Note: This backend delegates execution to Cursor cloud agent runs and streams text events.
+    """
+    TERMINAL_STATES = {"FINISHED", "FAILED", "CANCELLED"}
+
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.api_base = (cfg.get('apibase') or "https://api.cursor.com/v1").rstrip('/')
+        self.repo_url = cfg.get('repo_url')
+        self.starting_ref = cfg.get('starting_ref')
+        self.branch_name = cfg.get('branch_name')
+        self.auto_create_pr = cfg.get('auto_create_pr')
+        self.auto_generate_branch = cfg.get('auto_generate_branch')
+        self.skip_reviewer_request = cfg.get('skip_reviewer_request')
+        self.env_vars = cfg.get('env_vars')
+        self.model_params = cfg.get('model_params')
+        self.agent_id = cfg.get('agent_id')
+        self.latest_run_id = None
+
+    @staticmethod
+    def _blocks_to_text(content):
+        if isinstance(content, str): return content
+        if not isinstance(content, list): return str(content)
+        texts = []
+        for b in content:
+            if not isinstance(b, dict): continue
+            btype = b.get("type")
+            if btype == "text" and b.get("text"): texts.append(b["text"])
+            elif btype == "tool_result":
+                tr = b.get("content", "")
+                if isinstance(tr, list):
+                    tr = "\n".join(x.get("text", "") for x in tr if isinstance(x, dict))
+                texts.append(f"<tool_result>{tr}</tool_result>")
+        return "\n".join(t for t in texts if t).strip()
+
+    def _auth_headers(self, accept_sse=False):
+        token = base64.b64encode(f"{self.api_key}:".encode("utf-8")).decode("ascii")
+        h = {"Authorization": f"Basic {token}"}
+        if accept_sse: h["Accept"] = "text/event-stream"
+        else: h["Content-Type"] = "application/json"
+        return h
+
+    def _post_json(self, path, payload=None):
+        url = auto_make_url(self.api_base, path)
+        resp = requests.post(
+            url, headers=self._auth_headers(), json=payload or {},
+            timeout=(self.connect_timeout, self.read_timeout), proxies=self.proxies, verify=self.verify
+        )
+        if resp.status_code >= 400:
+            body = resp.text.strip()[:500] if resp.text else ""
+            raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+        return resp.json()
+
+    def _get_json(self, path):
+        url = auto_make_url(self.api_base, path)
+        resp = requests.get(
+            url, headers=self._auth_headers(), timeout=(self.connect_timeout, self.read_timeout),
+            proxies=self.proxies, verify=self.verify
+        )
+        if resp.status_code >= 400:
+            body = resp.text.strip()[:500] if resp.text else ""
+            raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+        return resp.json()
+
+    def _create_agent_and_run(self, prompt_text):
+        if not self.repo_url:
+            raise RuntimeError("Cursor Cloud Agents requires 'repo_url' in config.")
+        payload = {"prompt": {"text": prompt_text}, "repos": [{"url": self.repo_url}]}
+        if self.starting_ref: payload["repos"][0]["startingRef"] = self.starting_ref
+        if self.model:
+            payload["model"] = {"id": self.model}
+            if isinstance(self.model_params, list) and self.model_params:
+                payload["model"]["params"] = self.model_params
+        if self.branch_name: payload["branchName"] = self.branch_name
+        if self.auto_create_pr is not None: payload["autoCreatePR"] = bool(self.auto_create_pr)
+        if self.auto_generate_branch is not None: payload["autoGenerateBranch"] = bool(self.auto_generate_branch)
+        if self.skip_reviewer_request is not None: payload["skipReviewerRequest"] = bool(self.skip_reviewer_request)
+        if isinstance(self.env_vars, dict) and self.env_vars: payload["envVars"] = self.env_vars
+        data = self._post_json("agents", payload)
+        self.agent_id = (data.get("agent") or {}).get("id")
+        self.latest_run_id = (data.get("run") or {}).get("id")
+        if not self.agent_id or not self.latest_run_id:
+            raise RuntimeError(f"Malformed create-agent response: {json.dumps(data, ensure_ascii=False)[:500]}")
+        return self.latest_run_id
+
+    def _create_followup_run(self, prompt_text):
+        if not self.agent_id:
+            return self._create_agent_and_run(prompt_text)
+        data = self._post_json(f"agents/{self.agent_id}/runs", {"prompt": {"text": prompt_text}})
+        run_id = (data.get("run") or {}).get("id")
+        if not run_id:
+            raise RuntimeError(f"Malformed create-run response: {json.dumps(data, ensure_ascii=False)[:500]}")
+        self.latest_run_id = run_id
+        return run_id
+
+    def _poll_run_until_terminal(self, run_id):
+        for _ in range(180):
+            data = self._get_json(f"agents/{self.agent_id}/runs/{run_id}")
+            status = str(data.get("status", "")).upper()
+            if status in self.TERMINAL_STATES: return status
+            time.sleep(1.0)
+        return "TIMEOUT"
+
+    def _stream_run(self, run_id):
+        url = auto_make_url(self.api_base, f"agents/{self.agent_id}/runs/{run_id}/stream")
+        content = ""
+        status = "UNKNOWN"
+        with requests.get(
+            url, headers=self._auth_headers(accept_sse=True), stream=True,
+            timeout=(self.connect_timeout, self.read_timeout), proxies=self.proxies, verify=self.verify
+        ) as resp:
+            if resp.status_code >= 400:
+                body = resp.text.strip()[:500] if resp.text else ""
+                raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+            event_name = None
+            # Force UTF-8 decoding for SSE lines. requests' implicit encoding can be wrong
+            # for event streams and cause mojibake (e.g. Chinese text garbled).
+            for raw in resp.iter_lines(decode_unicode=False):
+                if raw is None: continue
+                line = (raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+                if not line:
+                    event_name = None
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                    continue
+                if not line.startswith("data:"): continue
+                data_str = line[5:].strip()
+                if data_str == "{}" and event_name == "done": break
+                try: data = json.loads(data_str) if data_str else {}
+                except Exception: data = {}
+                if event_name in ("assistant", "thinking"):
+                    text = data.get("text", "")
+                    if text:
+                        content += text
+                        yield text
+                elif event_name == "status":
+                    status = str(data.get("status", status)).upper()
+                elif event_name == "result":
+                    status = str(data.get("status", status)).upper()
+                elif event_name == "error":
+                    msg = data.get("message", str(data))
+                    err = f"!!!Error: Cursor Cloud Agent stream error: {msg}"
+                    yield err
+                    return err, "FAILED"
+        if status not in self.TERMINAL_STATES:
+            status = self._poll_run_until_terminal(run_id)
+        return content, status
+
+    def ask(self, msg):
+        assert type(msg) is dict
+        prompt_text = self._blocks_to_text(msg.get("content", ""))
+        if not prompt_text:
+            prompt_text = "(empty prompt)"
+        with self.lock:
+            self.history.append({"role": "user", "content": [{"type": "text", "text": prompt_text}]})
+        run_id = None
+        final_text = ""
+        run_status = "UNKNOWN"
+        try:
+            run_id = self._create_followup_run(prompt_text)
+            gen = self._stream_run(run_id)
+            try:
+                while True:
+                    chunk = next(gen)
+                    final_text += chunk
+                    yield chunk
+            except StopIteration as e:
+                final_text, run_status = e.value or (final_text, run_status)
+            if run_status == "FAILED" and not final_text.startswith("!!!Error:"):
+                final_text = f"!!!Error: Cursor Cloud Agent run failed (run_id={run_id})"
+        except Exception as e:
+            final_text = f"!!!Error: {type(e).__name__}: {e}"
+            yield final_text
+            run_status = "FAILED"
+        if final_text and not final_text.startswith("!!!Error:"):
+            self.history.append({"role": "assistant", "content": [{"type": "text", "text": final_text}]})
+        return MockResponse("", final_text, [], json.dumps({"agent_id": self.agent_id, "run_id": run_id, "status": run_status}, ensure_ascii=False), stop_reason=run_status.lower())
+
 def openai_tools_to_claude(tools):
     """[{type:'function', function:{name,description,parameters}}] → [{name,description,input_schema}]."""
     result = []
@@ -1008,13 +1188,15 @@ class NativeToolClient:
 def resolve_session(cfg_name):
     cfg = reload_mykeys()[0].get(cfg_name)
     if not cfg: raise ValueError(f"Config '{cfg_name}' not in mykey")
+    if isinstance(cfg, dict) and (cfg.get('provider') == 'cursor_cloud_agent' or cfg.get('cursor_cloud_agent') is True):
+        return CursorCloudAgentSession(cfg=cfg)
     if 'native' in cfg_name: return (NativeClaudeSession if 'claude' in cfg_name else NativeOAISession)(cfg=cfg)
     if 'claude' in cfg_name: return ClaudeSession(cfg=cfg)
     return LLMSession(cfg=cfg) if 'oai' in cfg_name else None
 
 def resolve_client(cfg_name):
     s = resolve_session(cfg_name)
-    return (NativeToolClient(s) if isinstance(s, (NativeClaudeSession, NativeOAISession)) else ToolClient(s)) if s else None
+    return (NativeToolClient(s) if isinstance(s, (NativeClaudeSession, NativeOAISession, CursorCloudAgentSession)) else ToolClient(s)) if s else None
 
 def fast_ask(prompt, cfg_name):
     sess = resolve_session(cfg_name)
