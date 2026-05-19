@@ -701,14 +701,28 @@ class NativeOAISession(NativeClaudeSession):
         messages = _ensure_thinking_blocks(messages, self.model)
         return (yield from _openai_stream(self, _msgs_claude2oai(messages)))
 
+class CursorAPIError(RuntimeError):
+    def __init__(self, status_code, body=""):
+        self.status_code = status_code
+        self.body = (body or "").strip()[:500]
+        super().__init__(f"HTTP {status_code}" + (f": {self.body}" if self.body else ""))
+
 class CursorCloudAgentSession(BaseSession):
     """Cursor Cloud Agents API session.
     Note: This backend delegates execution to Cursor cloud agent runs and streams text events.
     """
     TERMINAL_STATES = {"FINISHED", "FAILED", "CANCELLED"}
+    _STREAM_RETRY_EXC = (
+        requests.exceptions.ReadTimeout,
+        requests.exceptions.ConnectionError,
+        requests.exceptions.ChunkedEncodingError,
+    )
 
     def __init__(self, cfg):
         super().__init__(cfg)
+        # Cloud agent create + SSE can idle >30s; BaseSession defaults to 30 when stream=True.
+        if 'read_timeout' not in cfg:
+            self.read_timeout = max(self.read_timeout, 300)
         self.api_base = (cfg.get('apibase') or "https://api.cursor.com/v1").rstrip('/')
         self.repo_url = cfg.get('repo_url')
         self.starting_ref = cfg.get('starting_ref')
@@ -717,9 +731,31 @@ class CursorCloudAgentSession(BaseSession):
         self.auto_generate_branch = cfg.get('auto_generate_branch')
         self.skip_reviewer_request = cfg.get('skip_reviewer_request')
         self.env_vars = cfg.get('env_vars')
+        self.execution_env = self._resolve_execution_env(cfg)
         self.model_params = cfg.get('model_params')
         self.agent_id = cfg.get('agent_id')
         self.latest_run_id = None
+        self.agent_busy_retries = max(1, int(cfg.get('agent_busy_retries', 15)))
+        self.agent_busy_delay = max(0.5, float(cfg.get('agent_busy_delay', 2.0)))
+        self.stream_resume_retries = max(0, int(cfg.get('stream_resume_retries', 5)))
+
+    @staticmethod
+    def _resolve_execution_env(cfg):
+        """Map mykey env / env_type+env_name → Cloud Agents API env object."""
+        env = cfg.get('env')
+        if isinstance(env, dict) and env.get('type'):
+            out = {"type": str(env['type']).strip().lower()}
+            if env.get('name'):
+                out['name'] = str(env['name']).strip()
+            return out
+        env_type = cfg.get('env_type')
+        if not env_type:
+            return None
+        out = {"type": str(env_type).strip().lower()}
+        env_name = cfg.get('env_name')
+        if env_name:
+            out['name'] = str(env_name).strip()
+        return out
 
     @staticmethod
     def _blocks_to_text(content):
@@ -752,7 +788,7 @@ class CursorCloudAgentSession(BaseSession):
         )
         if resp.status_code >= 400:
             body = resp.text.strip()[:500] if resp.text else ""
-            raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+            raise CursorAPIError(resp.status_code, body)
         return resp.json()
 
     def _get_json(self, path):
@@ -763,14 +799,24 @@ class CursorCloudAgentSession(BaseSession):
         )
         if resp.status_code >= 400:
             body = resp.text.strip()[:500] if resp.text else ""
-            raise RuntimeError(f"HTTP {resp.status_code}: {body}")
+            raise CursorAPIError(resp.status_code, body)
         return resp.json()
 
     def _create_agent_and_run(self, prompt_text):
-        if not self.repo_url:
+        named_cloud = (
+            self.execution_env
+            and self.execution_env.get("type") == "cloud"
+            and self.execution_env.get("name")
+        )
+        if not named_cloud and not self.repo_url:
             raise RuntimeError("Cursor Cloud Agents requires 'repo_url' in config.")
-        payload = {"prompt": {"text": prompt_text}, "repos": [{"url": self.repo_url}]}
-        if self.starting_ref: payload["repos"][0]["startingRef"] = self.starting_ref
+        payload = {"prompt": {"text": prompt_text}}
+        if not named_cloud:
+            payload["repos"] = [{"url": self.repo_url}]
+            if self.starting_ref:
+                payload["repos"][0]["startingRef"] = self.starting_ref
+        if self.execution_env:
+            payload["env"] = self.execution_env
         if self.model:
             payload["model"] = {"id": self.model}
             if isinstance(self.model_params, list) and self.model_params:
@@ -790,12 +836,26 @@ class CursorCloudAgentSession(BaseSession):
     def _create_followup_run(self, prompt_text):
         if not self.agent_id:
             return self._create_agent_and_run(prompt_text)
-        data = self._post_json(f"agents/{self.agent_id}/runs", {"prompt": {"text": prompt_text}})
-        run_id = (data.get("run") or {}).get("id")
-        if not run_id:
-            raise RuntimeError(f"Malformed create-run response: {json.dumps(data, ensure_ascii=False)[:500]}")
-        self.latest_run_id = run_id
-        return run_id
+        path = f"agents/{self.agent_id}/runs"
+        payload = {"prompt": {"text": prompt_text}}
+        for attempt in range(self.agent_busy_retries):
+            try:
+                data = self._post_json(path, payload)
+                run_id = (data.get("run") or {}).get("id")
+                if not run_id:
+                    raise RuntimeError(f"Malformed create-run response: {json.dumps(data, ensure_ascii=False)[:500]}")
+                self.latest_run_id = run_id
+                return run_id
+            except CursorAPIError as e:
+                if e.status_code != 409:
+                    raise
+                if self.latest_run_id:
+                    self._poll_run_until_terminal(self.latest_run_id)
+                else:
+                    time.sleep(self.agent_busy_delay)
+        raise RuntimeError(
+            f"Cursor Cloud Agent agent_busy: still busy after {self.agent_busy_retries} retries"
+        )
 
     def _poll_run_until_terminal(self, run_id):
         for _ in range(180):
@@ -805,51 +865,112 @@ class CursorCloudAgentSession(BaseSession):
             time.sleep(1.0)
         return "TIMEOUT"
 
-    def _stream_run(self, run_id):
+    def _sse_decode_line(self, raw):
+        if raw is None: return ""
+        return (raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
+
+    def _handle_sse_event(self, event_name, data, state):
+        """Update state and return text chunk to yield, or None. Sets state['failed']/['done'] on terminal events."""
+        if event_name in ("assistant", "thinking"):
+            text = data.get("text", "")
+            if text:
+                state["content"] += text
+                return text
+        elif event_name == "status":
+            state["status"] = str(data.get("status", state["status"])).upper()
+        elif event_name == "result":
+            state["status"] = str(data.get("status", state["status"])).upper()
+        elif event_name == "error":
+            msg = data.get("message", str(data))
+            state["failed"] = True
+            state["error_text"] = f"!!!Error: Cursor Cloud Agent stream error: {msg}"
+        return None
+
+    def _consume_sse_response(self, resp, state):
+        event_name = None
+        for raw in resp.iter_lines(decode_unicode=False):
+            line = self._sse_decode_line(raw)
+            if not line:
+                event_name = None
+                continue
+            if line.startswith("id:"):
+                state["last_event_id"] = line[3:].strip()
+                continue
+            if line.startswith("event:"):
+                event_name = line[6:].strip()
+                continue
+            if not line.startswith("data:"):
+                continue
+            data_str = line[5:].strip()
+            if data_str == "{}" and event_name == "done":
+                state["done"] = True
+                break
+            try:
+                data = json.loads(data_str) if data_str else {}
+            except Exception:
+                data = {}
+            chunk = self._handle_sse_event(event_name, data, state)
+            if chunk:
+                yield chunk
+            if state.get("failed") or state.get("done"):
+                break
+
+    def _open_sse_stream(self, run_id, state):
         url = auto_make_url(self.api_base, f"agents/{self.agent_id}/runs/{run_id}/stream")
-        content = ""
-        status = "UNKNOWN"
+        headers = self._auth_headers(accept_sse=True)
+        last_id = state.get("last_event_id")
+        if last_id:
+            headers["Last-Event-ID"] = last_id
         with requests.get(
-            url, headers=self._auth_headers(accept_sse=True), stream=True,
+            url, headers=headers, stream=True,
             timeout=(self.connect_timeout, self.read_timeout), proxies=self.proxies, verify=self.verify
         ) as resp:
+            if resp.status_code == 410:
+                state["stream_expired"] = True
+                return
+            if resp.status_code == 400:
+                body = (resp.text or "").lower()
+                if "invalid_last_event_id" in body:
+                    state["last_event_id"] = None
+                    return
             if resp.status_code >= 400:
                 body = resp.text.strip()[:500] if resp.text else ""
-                raise RuntimeError(f"HTTP {resp.status_code}: {body}")
-            event_name = None
-            # Force UTF-8 decoding for SSE lines. requests' implicit encoding can be wrong
-            # for event streams and cause mojibake (e.g. Chinese text garbled).
-            for raw in resp.iter_lines(decode_unicode=False):
-                if raw is None: continue
-                line = (raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)).strip()
-                if not line:
-                    event_name = None
-                    continue
-                if line.startswith("event:"):
-                    event_name = line[6:].strip()
-                    continue
-                if not line.startswith("data:"): continue
-                data_str = line[5:].strip()
-                if data_str == "{}" and event_name == "done": break
-                try: data = json.loads(data_str) if data_str else {}
-                except Exception: data = {}
-                if event_name in ("assistant", "thinking"):
-                    text = data.get("text", "")
-                    if text:
-                        content += text
-                        yield text
-                elif event_name == "status":
-                    status = str(data.get("status", status)).upper()
-                elif event_name == "result":
-                    status = str(data.get("status", status)).upper()
-                elif event_name == "error":
-                    msg = data.get("message", str(data))
-                    err = f"!!!Error: Cursor Cloud Agent stream error: {msg}"
-                    yield err
-                    return err, "FAILED"
-        if status not in self.TERMINAL_STATES:
-            status = self._poll_run_until_terminal(run_id)
-        return content, status
+                raise CursorAPIError(resp.status_code, body)
+            yield from self._consume_sse_response(resp, state)
+
+    def _stream_run(self, run_id):
+        state = {
+            "content": "", "status": "UNKNOWN", "last_event_id": None,
+            "done": False, "failed": False, "error_text": "", "stream_expired": False,
+        }
+        for resume_attempt in range(self.stream_resume_retries + 1):
+            try:
+                for chunk in self._open_sse_stream(run_id, state):
+                    yield chunk
+            except self._STREAM_RETRY_EXC:
+                if resume_attempt >= self.stream_resume_retries:
+                    break
+                time.sleep(min(2 ** (resume_attempt + 1), 8))
+                continue
+            except CursorAPIError as e:
+                if e.status_code == 410:
+                    state["stream_expired"] = True
+                else:
+                    raise
+            if state.get("failed"):
+                yield state["error_text"]
+                return state["content"], "FAILED"
+            if state.get("done") or state["status"] in self.TERMINAL_STATES:
+                return state["content"], state["status"]
+            if state.get("stream_expired"):
+                break
+            if resume_attempt < self.stream_resume_retries:
+                time.sleep(min(2 ** (resume_attempt + 1), 8))
+                continue
+            break
+        if state["status"] not in self.TERMINAL_STATES:
+            state["status"] = self._poll_run_until_terminal(run_id)
+        return state["content"], state["status"]
 
     def ask(self, msg):
         assert type(msg) is dict
